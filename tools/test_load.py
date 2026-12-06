@@ -791,9 +791,12 @@ check("  ratio", G.DoesItDieDB.execRatios[22828].ratio, round(700 / 1.2 / 590, 3
 G.DoesItDieTestNS = ns
 lua.execute("""
     local tracking = DoesItDieTestNS.tracking
-    realRatFactor, realRatRank = tracking.rendAndTearFactor, tracking.rendAndTearRank
+    realHitFactor, realRatRank = tracking.hitFactor, tracking.rendAndTearRank
     ratBleeding = true
-    tracking.rendAndTearFactor = function() if ratBleeding then return 1.15, true end return 1, false end
+    tracking.hitFactor = function(unit, name, school)
+        if ratBleeding and name == "Ferocious Bite" and school == 1 then return 1.15, "Rend and Tear" end
+        return 1, ""
+    end
 """)
 ratio = G.DoesItDieDB.execRatios[22828].ratio
 check("Rend and Tear: Bite on a bleeding mob x1.15", round(estimate(), 2), round((490 + 80) * ratio * 1.15, 2))
@@ -819,7 +822,7 @@ check("  old ratio divided once the rank is known", G.DoesItDieDB.execRatios[228
 estimate()
 check("  only once", G.DoesItDieDB.execRatios[22828].ratio, 1.0)
 lua.execute("""
-    DoesItDieTestNS.tracking.rendAndTearFactor = realRatFactor
+    DoesItDieTestNS.tracking.hitFactor = realHitFactor
     DoesItDieTestNS.tracking.rendAndTearRank = realRatRank
 """)
 # Options' "Reset learned tick sizes" (ns.resetLearnedTicks) clears execute ratios and active DoT snapshots too.

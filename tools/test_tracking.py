@@ -67,13 +67,17 @@ local comboReading
 -- The player's class (UnitClass's second return): stacking DoTs only stack for their own class.
 local playerClass = "DRUID"
 function UnitClass() return playerClass, playerClass end
--- The talent tree, as Classic's API gives it: Rend and Tear's rank (nil: no talent API at all).
+-- The talent tree, as Classic's API gives it: Rend and Tear's rank (nil: no talent API at all), and other talents'
+-- ranks by name (api.talents).
 local talentRank
-function GetNumTalentTabs() if talentRank then return 2 end end
-function GetNumTalents(tab) return 2 end
+local otherTalents = {}
+local TREE = { "Ferocity", "Rend and Tear", "Soul Siphon", "Fire Power", "Shadow and Flame", "Improved Kidney Shot" }
+function GetNumTalentTabs() if talentRank then return 1 end end
+function GetNumTalents(tab) return #TREE end
 function GetTalentInfo(tab, index)
-    if tab == 2 and index == 2 then return "Rend and Tear", "", 1, 1, talentRank, 5 end
-    return "Ferocity", "", 1, 1, 0, 5
+    local name = TREE[index]
+    if name == "Rend and Tear" then return name, "", 1, 1, talentRank, 5 end
+    return name, "", 1, 1, otherTalents[name] or 0, 5
 end
 function GetComboPoints() return comboReading end
 local castCount = 0
@@ -131,6 +135,15 @@ local SPELLS = {
     [41] = { "Curse of Tongues", "Forces the target to speak in Demonic, increasing the casting time of all spells by 60%. Only one Curse per Warlock can be active on any one target. Lasts 30 sec." },
     [42] = { "Curse of Exhaustion", "Reduces the target's movement speed by 30% for 12 sec. Only one Curse per Warlock can be active on any one target." },
     [37] = { "Curse of Weakness", "Physical damage caused by the target is reduced by 37 for 2 min. Only one Curse per Warlock can be active on any one target." },
+    -- Talents and talent abilities (TALENT in DoesItDie.lua): Forever's tooltips (foreverchanges.pro).
+    [45] = { "Conflagrate", "Ignites a target that is already afflicted by your Immolate spell, dealing 172 to 216 Fire damage and consuming your Immolate effect." },
+    [46] = { "Shadowburn", "Instantly blasts the target for 251 to 281 Shadow damage. If the target dies within 8 sec of Shadowburn, and yields experience or honor, the caster gains a Soul Shard." },
+    [47] = { "Arcane Power", "For the next 15 sec, your spells deal 30% more damage while costing 30% more mana to cast." },
+    [48] = { "Death Wish", "When activated, increases your Physical damage done by 20% and makes you immune to Fear effects, but increases all damage you take by 5%. Lasts 30 sec." },
+    [49] = { "Amplify Curse", "Increases the effect of your next Curse of Weakness or Bane of Agony by 50%, or your next Curse of Exhaustion by 20%. Lasts 30 sec." },
+    [50] = { "Kidney Shot", "Finishing move that stuns the target. Lasts longer per combo point:\\n1 point : 2 seconds\\n2 points: 3 seconds\\n3 points: 4 seconds\\n4 points: 5 seconds\\n5 points: 6 seconds" },
+    [51] = { "Fireball", "Hurls a fiery ball that causes 425 to 541 Fire damage and an additional 60 Fire damage over 8 sec." },
+    [52] = { "Pyroblast", "Hurls an immense fiery boulder that causes 520 to 646 Fire damage and an additional 44 Fire damage over 12 sec." },
     [15] = { "Explosive Trap", "Place a Fire trap that explodes when an enemy approaches, causing 201 to 257 Fire damage and 330 additional Fire damage over 20 sec to all within 10 yards. Trap will exist for 1 min. Only one Fire trap can be active at a time." },
 }
 local function spellNameAndDescription(id) return SPELLS[id][1], SPELLS[id][2] end
@@ -165,20 +178,35 @@ function api.reset(waitMode, estimateDuringCast)
     mouseoverCast.enabled, mouseoverCast.key, mouseoverCast.held = false, "NONE", false
     ComboFrame = nil
     playerClass = "DRUID"
-    talentRank, RAT.known, RAT.readAt, db.rendAndTearScaled = nil, nil, -math.huge, nil
+    talentRank, TALENT.known, TALENT.readAt, db.rendAndTearScaled, db.talentScaled = nil, {}, -math.huge, nil, nil
+    otherTalents, TALENT.buffs, TALENT.armed = {}, {}, nil
     channelInfo = nil
     channel.pending, channel.recent, channel.dot = nil, nil, nil
     log = {}
 end
 function api.learn(spellID, perTick) db.ticks[spellID] = perTick end
 -- Rend and Tear's rank. Sizes learned before (api.learn) are taken as unbuffed unless `migrate`: then they're the
--- old learned sizes that hold the bonus (RAT.rescaleLearned).
+-- old learned sizes that hold the bonus (TALENT.rescaleLearned).
 function api.talent(rank, migrate)
-    talentRank, RAT.readAt = rank, -math.huge
+    talentRank, TALENT.readAt = rank, -math.huge
     if not migrate then db.rendAndTearScaled = setmetatable({}, { __index = function() return true end }) end
 end
+-- Other talents' ranks: name, rank, ... (the talent tree becomes readable). `migrate` as for api.talent.
+function api.talents(...)
+    local args = {...}
+    for i = 1, #args, 2 do otherTalents[args[i]] = args[i + 1] end
+    talentRank = talentRank or 0
+    TALENT.readAt = -math.huge
+    db.talentScaled = setmetatable({}, { __index = function() return true end })
+end
+function api.migrateTalents() db.talentScaled = {} end
+-- What an execute hit of `name` (English) in `school` gets on the target now.
+function api.hitFactor(name, school)
+    local f, names = TALENT.hitFactor(unitKey("target"), name, school)
+    return string.format("%.3f %s", f, names)
+end
 function api.biteFactor()
-    local f, found = RAT.bleedingFactor(unitKey("target"))
+    local f, found = TALENT.bleedingFactor(unitKey("target"))
     return string.format("%.2f %s", f, tostring(found))
 end
 -- The one-time forgetting of sizes learned before the over-999 fix (forgetPreFixLearning): on, as after ADDON_LOADED.
@@ -1415,7 +1443,7 @@ sim.reset(); sim.talent(0); sim.learn(2, 13); sim.cast(2)
 check("  rank 0: 39", sim.marker(), "39 dmg from 1 DoT(s)")
 sim.reset(); sim.talent(5); sim.learn(2, 13); sim.cast(2)
 check("  rank 5: 3 x 13 x 1.15 = 45", sim.marker(), "45 dmg from 1 DoT(s)")
-check("  logged", "TALENT Rend and Tear rank 5 (talent tree): x1.15 to bleeds" in sim.log(), True)
+check("  logged", "TALENT Rend and Tear rank 5 (talent tree): +15%" in sim.log(), True)
 sim.reset(); sim.talent(2); sim.learn(2, 13); sim.cast(2)
 check("  rank 2: 3 x 13 x 1.06 = 41", sim.marker(), "41 dmg from 1 DoT(s)")
 sim.reset(); sim.talent(5); sim.learn("4x5", 23); sim.comboAPI(5); sim.cast(4)
@@ -1459,6 +1487,103 @@ sim.target("other")
 check("  not on another mob", sim.biteFactor(), "1.00 false")
 sim.target("mob"); at(9.5)
 check("  Rake expired: none", sim.biteFactor(), "1.00 false")
+
+# 5c. Talents whose bonus comes and goes (TALENT in DoesItDie.lua).
+def show(label, expected):
+    check(label, sim.marker(), expected)
+
+# Soul Siphon (warlock, 3 ranks): Drain Life, Drain Soul and Wrack +4% per rank for each of our Corruption, Siphon Life
+# and Bane of Agony on the target. Drain Life: 5 ticks of 51 = 255.
+sim.reset(); sim.playerClass("WARLOCK"); sim.talents("Soul Siphon", 3); sim.cast(26); sim.channelStart(26, 5)
+show("Soul Siphon 3/3: Drain Life alone 255", "255 dmg from 1 DoT(s)")
+sim.reset(); sim.playerClass("WARLOCK"); sim.talents("Soul Siphon", 3); sim.learn(1, 25); sim.cast(1)
+sim.cast(26); sim.channelStart(26, 5)
+show("  with our Corruption: 100 + 255 x 1.12 = 386", "386 dmg from 2 DoT(s)")
+check("  logged", "TALENT Soul Siphon rank 3 (talent tree): +12% per effect" in sim.log(), True)
+sim.reset(); sim.playerClass("WARLOCK"); sim.talents("Soul Siphon", 1); sim.learn(1, 25); sim.learn(6, 6)
+sim.cast(1); sim.cast(6); sim.cast(26); sim.channelStart(26, 5)
+show("  1/3 with Corruption and Agony: 100 + 72 + 255 x 1.08 = 447", "447 dmg from 3 DoT(s)")
+sim.reset(); sim.playerClass("WARLOCK"); sim.talents("Soul Siphon", 3); sim.learn(1, 25); sim.cast(1)
+sim.cast(26); sim.channelStart(26, 5); at_base = sim.time(); sim.advance(1.0); sim.hit(57, 32)
+check("  a readable tick of 57 there learns 51 (57 / 1.12)", round(sim.learned(26), 1), 50.9)
+sim.reset(); sim.playerClass("MAGE"); sim.talents("Soul Siphon", 3); sim.learn(1, 25); sim.cast(1)
+sim.cast(26); sim.channelStart(26, 5)
+show("  not for other classes: 100 + 255", "355 dmg from 2 DoT(s)")
+# Sizes learned before held some of the bonus (it varied with the DoTs up): forgotten once, at the first cast.
+sim.reset(); sim.playerClass("WARLOCK"); sim.learn(26, 60); sim.talents("Soul Siphon", 3); sim.migrateTalents()
+sim.cast(26); sim.channelStart(26, 5)
+check("  an old learned Drain Life size is forgotten once", sim.learned(26), None)
+check("  logged", "TALENT Soul Siphon: learned size 26 60.0 forgotten" in sim.log(), True)
+sim.learn(26, 52); sim.cast(26)
+check("  and not again", sim.learned(26), 52)
+
+# Fire Power (mage, 3 ranks): Fire spells +1% per rank per Fire effect of ours on the target (up to 4).
+# Fireball's DoT: 60 over 8 sec; Pyroblast's: 44 over 12 sec.
+sim.reset(); sim.playerClass("MAGE"); sim.talents("Fire Power", 3); sim.cast(51)
+show("Fire Power 3/3: Fireball's DoT counts itself, 60 x 1.03 = 62", "62 dmg from 1 DoT(s)")
+sim.cast(52)
+show("  with Pyroblast's: (60 + 44) x 1.06 = 110", "110 dmg from 2 DoT(s)")
+sim.reset(); sim.playerClass("MAGE"); sim.talents("Fire Power", 0); sim.cast(51); sim.cast(52)
+show("  rank 0: 104", "104 dmg from 2 DoT(s)")
+
+# Shadow and Flame (warlock, 5 ranks): Conflagrate gives Shadow +4% per rank for 20 s, Shadowburn Fire.
+sim.reset(); sim.playerClass("WARLOCK"); sim.talents("Shadow and Flame", 5); sim.learn(1, 25); sim.learn(8, 20)
+sim.cast(1); sim.cast(8)
+show("Shadow and Flame 5/5: Corruption 100 + Immolate 100", "200 dmg from 2 DoT(s)")
+sim.cast(45)
+show("  after Conflagrate: Corruption x1.20 = 120, Immolate 100", "220 dmg from 2 DoT(s)")
+check("  logged", "BUFF Shadow and Flame (Conflagrate): x1.20 to school 32 for 20s" in sim.log(), True)
+sim.cast(46)
+show("  and Shadowburn: Immolate x1.20 too", "240 dmg from 2 DoT(s)")
+check("  Shadowburn's own execute hit gets the Shadow part", sim.hitFactor("Shadowburn", 32), "1.200 Shadow and Flame")
+sim.cast(36)
+check("  but not our Curse of the Elements (Shadowburn's estimate stays low)", sim.hitFactor("Shadowburn", 32), "1.200 Shadow and Flame")
+sim.reset(); sim.playerClass("WARLOCK"); sim.talents("Shadow and Flame", 5); sim.learn(1, 25); sim.cast(45)
+sim.advance(12.0); sim.cast(1)
+show("  ending 20 s after: Corruption's ticks at +15 and +18 get it, +21 and +24 don't (110)", "110 dmg from 1 DoT(s)")
+sim.reset(); sim.playerClass("WARLOCK"); sim.talents("Shadow and Flame", 0); sim.learn(1, 25); sim.cast(1); sim.cast(45)
+show("  rank 0: nothing", "100 dmg from 1 DoT(s)")
+
+# Arcane Power (mage): spells +30% for 15 s.
+sim.reset(); sim.playerClass("MAGE"); sim.cast(51); sim.cast(47)
+show("Arcane Power: Fireball's DoT 60 x 1.30 = 78", "78 dmg from 1 DoT(s)")
+check("  logged with the tooltip's numbers", "BUFF Arcane Power: x1.30 to spells for 15s" in sim.log(), True)
+sim.reset(); sim.playerClass("WARLOCK"); sim.cast(51); sim.cast(47)
+show("  only a mage's", "60 dmg from 1 DoT(s)")
+
+# Death Wish (warrior): Physical +20% for 30 s, Rend's ticks and the Execute icon.
+sim.reset(); base = sim.time(); sim.playerClass("WARRIOR"); sim.learn(5, 15); sim.cast(5); sim.cast(48)
+show("Death Wish: Rend 3 x 15 x 1.20 = 54", "54 dmg from 1 DoT(s)")
+check("  Execute's hit", sim.hitFactor("Execute", 1), "1.200 Death Wish")
+check("  not a Shadow hit", sim.hitFactor("Shadowburn", 32), "1.000 ")
+at(3.0); sim.hit(18, 1)
+check("  a readable Rend tick of 18 learns 15", round(sim.learned(5), 1), 15)
+
+# Amplify Curse (warlock): the next Bane of Agony deals 50% more; Curse of Weakness uses it up too.
+sim.reset(); sim.playerClass("WARLOCK"); sim.cast(49); sim.cast(6)
+show("Amplify Curse: Bane of Agony 72 x 1.50 = 108", "108 dmg from 1 DoT(s)")
+sim.cast(6)
+show("  used up: the recast is 72", "72 dmg from 1 DoT(s)")
+sim.reset(); sim.playerClass("WARLOCK"); sim.cast(49); sim.cast(37); sim.cast(6)
+show("  Curse of Weakness first takes it", "72 dmg from 1 DoT(s)")
+sim.reset(); sim.playerClass("WARLOCK"); sim.cast(49); sim.advance(31.0); sim.cast(6)
+show("  ran out after 30 s", "72 dmg from 1 DoT(s)")
+sim.reset(); sim.playerClass("WARLOCK"); sim.cast(49); sim.cast(6)
+check("  a Bane of Agony with it isn't a bleed for Bite", sim.biteFactor(), "1.00 false")
+
+# Improved Kidney Shot (rogue, 2 ranks): +5% per rank from our attacks while our Kidney Shot stun lasts (2-6 s).
+sim.reset(); sim.playerClass("ROGUE"); sim.talents("Improved Kidney Shot", 2); sim.learn(33, 40); sim.cast(33)
+sim.comboAPI(5); sim.cast(50)
+show("Improved Kidney Shot 2/2, 5 points (6 s): Garrote ticks at +3 and +6 x1.10 = 248", "248 dmg from 1 DoT(s)")
+check("  logged", "AMP Kidney Shot (id 50): x1.10 for 6s" in sim.log(), True)
+check("  Eviscerate's hit", sim.hitFactor("Eviscerate", 1), "1.100 Kidney Shot")
+sim.reset(); sim.playerClass("ROGUE"); sim.talents("Improved Kidney Shot", 2); sim.learn(33, 40); sim.cast(33)
+sim.comboAPI(1); sim.cast(50)
+show("  1 point (2 s): no tick in it, 240", "240 dmg from 1 DoT(s)")
+sim.reset(); sim.playerClass("ROGUE"); sim.talents("Improved Kidney Shot", 0); sim.learn(33, 40); sim.cast(33)
+sim.comboAPI(5); sim.cast(50)
+show("  rank 0: no bonus", "240 dmg from 1 DoT(s)")
+check("  and no amplifier", "AMP Kidney Shot" in sim.log(), False)
 
 # 6. Curse of the Elements (Forever: +8% Magic damage taken for 5 min) amplifies every non-Physical DoT.
 # Corruption: 4 ticks of 25 every 3s = 100; Immolate: 5 ticks of 20 = 100.
