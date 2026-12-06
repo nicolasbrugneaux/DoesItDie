@@ -16,6 +16,8 @@
 --    else DoesItDie.lua's count; unknown = 1 point). Extra points from crits (Primal Fury, Seal Fate) aren't
 --    counted, so it errs low. A combat isn't learned from for a finisher when any of its casts there had
 --    counted points, not read ones: an undercount would learn a ratio that's too high.
+--  * Ferocious Bite: times Rend and Tear's bonus (druid talent, up to 15%) while one of our bleeds is on the
+--    target; the learned ratio leaves it out (each cast's expected hit includes the bonus it had).
 -- C_Spell.IsSpellUsable, when readable, hides it while the ability can't be cast (Execute and Hammer of Wrath
 -- above 20%, not enough rage). Unverified in-game.
 
@@ -37,7 +39,7 @@ local POWER_NAMES = { [RAGE] = "rage", [ENERGY] = "energy" }
 local EXECUTES = {
     WARRIOR = { name = "Execute", ids = { 20662, 20661, 20660, 20658, 5308 }, melee = true, power = RAGE, cost = 15 },
     DRUID = { name = "Ferocious Bite", ids = { 31018, 22829, 22828, 22827, 22568 }, melee = true, finisher = true,
-        power = ENERGY, cost = 25 },
+        power = ENERGY, cost = 25, rendAndTear = true },
     ROGUE = { name = "Eviscerate", ids = { 31016, 11300, 11299, 8624, 8623, 6762, 6761, 6760, 2098 }, melee = true,
         finisher = true },
     PALADIN = { name = "Hammer of Wrath", ids = { 24239, 24274, 24275 }, school = 2 },
@@ -233,6 +235,36 @@ local function learnedRatio(spellID)
     return saved and saved.ratio or 1
 end
 
+-- Rend and Tear (druid talent, DoesItDie.lua's RAT): Ferocious Bite hits a mob bleeding from our Rake, Rip,
+-- Lacerate or Pounce for up to 15% more. Learned ratios leave it out (onCastSucceeded), so it's applied here.
+local function bleedBonus(info)
+    if not info.rendAndTear or not (ns.tracking and ns.tracking.rendAndTearFactor) then return 1, false end
+    return ns.tracking.rendAndTearFactor("target")
+end
+
+-- Ratios learned before the talent was counted averaged Bites with and without it: divided by the whole bonus
+-- once, when the rank is first known (errs low until the meter teaches it again). Every rank's ID, since Forever
+-- renumbers some and the ability may have been found by name.
+local function rescaleOldRatios()
+    if not ability or not ability.info.rendAndTear or not (ns.tracking and ns.tracking.rendAndTearRank) then return end
+    db.rendAndTearScaled = db.rendAndTearScaled or {}
+    if db.rendAndTearScaled.execute then return end
+    local rank, factor = ns.tracking.rendAndTearRank()
+    if rank == nil then return end
+    db.rendAndTearScaled.execute = true
+    if factor == 1 or not db.execRatios then return end
+    local ids = { [ability.spellID] = true }
+    for _, id in ipairs(ability.info.ids) do ids[id] = true end
+    for id in pairs(ids) do
+        local saved = db.execRatios[id]
+        if saved and saved.ratio then
+            ns.trace(string.format("EXEC Rend and Tear: learned ratio %d %.3f -> %.3f", id, saved.ratio,
+                saved.ratio / factor))
+            saved.ratio = math.floor(saved.ratio / factor * 1000 + 0.5) / 1000
+        end
+    end
+end
+
 -- The hit to compare with the target's health, and how it was made (for the log), or nil.
 local function estimate()
     if not ability then return nil end
@@ -252,12 +284,14 @@ local function estimate()
             .. string.format(" (%d: %s)", ability.spellID, shown)
     end
     local extra = perPower > 0 and extraPower(ability.spellID, info) or 0
+    rescaleOldRatios()
     local ratio = learnedRatio(ability.spellID)
-    local hit = (low + perPower * (extra or 0)) * ratio
-    return hit, string.format("%s: %s%d%s x %.2f learned = %d", ability.name,
+    local bonus, bleeding = bleedBonus(info)
+    local hit = (low + perPower * (extra or 0)) * ratio * bonus
+    return hit, string.format("%s: %s%d%s x %.2f learned%s = %d", ability.name,
         points and string.format("%d point(s) ", points) or "", low,
         perPower > 0 and string.format(" + %d %s x %g", extra or 0, POWER_NAMES[info.power] or "power", perPower)
-        or "", ratio, hit)
+        or "", ratio, bleeding and bonus ~= 1 and string.format(" x %.2f Rend and Tear", bonus) or "", hit)
 end
 
 ---------------------------------------------------------------------------
@@ -273,7 +307,7 @@ local atSend = {}
 local function onCastSent(castGUID, spellID)
     if not ability or isSecret(spellID) or spellID ~= ability.spellID then return end
     if not castGUID or isSecret(castGUID) then return end
-    local sent = { extra = extraPower(spellID, ability.info) or false }
+    local sent = { extra = extraPower(spellID, ability.info) or false, bonus = (bleedBonus(ability.info)) }
     if ability.info.finisher then sent.points, sent.pointsRead = comboPoints() end
     atSend[castGUID] = sent
 end
@@ -295,7 +329,9 @@ local function onCastSucceeded(castGUID, spellID)
     elseif finisher and not (sent and sent.pointsRead and sent.points and sent.points > 0) then
         t.unclear = "combo points weren't readable at a cast (counted ones can be too few)"
     end
-    t.expected = t.expected + (low + high) / 2 + perPower * (extra or 0)
+    -- Rend and Tear's bonus at the cast goes into the expected hit, so the ratio learned is the unbuffed one.
+    local bonus = sent and sent.bonus or (bleedBonus(ability.info))
+    t.expected = t.expected + ((low + high) / 2 + perPower * (extra or 0)) * bonus
 end
 
 -- How much crits add to an average hit: 1 + chance x (multiplier - 1). Read out of combat (after it).

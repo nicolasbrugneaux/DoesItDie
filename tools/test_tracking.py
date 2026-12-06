@@ -67,6 +67,14 @@ local comboReading
 -- The player's class (UnitClass's second return): stacking DoTs only stack for their own class.
 local playerClass = "DRUID"
 function UnitClass() return playerClass, playerClass end
+-- The talent tree, as Classic's API gives it: Rend and Tear's rank (nil: no talent API at all).
+local talentRank
+function GetNumTalentTabs() if talentRank then return 2 end end
+function GetNumTalents(tab) return 2 end
+function GetTalentInfo(tab, index)
+    if tab == 2 and index == 2 then return "Rend and Tear", "", 1, 1, talentRank, 5 end
+    return "Ferocity", "", 1, 1, 0, 5
+end
 function GetComboPoints() return comboReading end
 local castCount = 0
 local SPELLS = {
@@ -157,11 +165,22 @@ function api.reset(waitMode, estimateDuringCast)
     mouseoverCast.enabled, mouseoverCast.key, mouseoverCast.held = false, "NONE", false
     ComboFrame = nil
     playerClass = "DRUID"
+    talentRank, RAT.known, RAT.readAt, db.rendAndTearScaled = nil, nil, -math.huge, nil
     channelInfo = nil
     channel.pending, channel.recent, channel.dot = nil, nil, nil
     log = {}
 end
 function api.learn(spellID, perTick) db.ticks[spellID] = perTick end
+-- Rend and Tear's rank. Sizes learned before (api.learn) are taken as unbuffed unless `migrate`: then they're the
+-- old learned sizes that hold the bonus (RAT.rescaleLearned).
+function api.talent(rank, migrate)
+    talentRank, RAT.readAt = rank, -math.huge
+    if not migrate then db.rendAndTearScaled = setmetatable({}, { __index = function() return true end }) end
+end
+function api.biteFactor()
+    local f, found = RAT.bleedingFactor(unitKey("target"))
+    return string.format("%.2f %s", f, tostring(found))
+end
 -- The one-time forgetting of sizes learned before the over-999 fix (forgetPreFixLearning): on, as after ADDON_LOADED.
 function api.overThousandCheck() db.overThousandChecked = {} end
 function api.learned(spellID) return db.ticks[spellID] end
@@ -1387,6 +1406,59 @@ check("Meter: mixed unbuffed + Hemorrhage Garrote ticks learn unbuffed baseline 
 sim.reset(); base = sim.time(); sim.playerClass("ROGUE"); sim.learn(33, 40); sim.cast(33); sim.cast(35)
 at(3.0); sim.hit(56, 1)
 check("Readable Garrote tick under Hemorrhage (56) learns unbuffed baseline (40)", sim.learned(33), 40)
+
+# 5b. Rend and Tear (Forever druid talent: +3% per rank to melee abilities on bleeding targets, 15% at 5/5). A druid's
+# bleeds always tick on a bleeding mob, so their ticks get it; learned sizes stay unbuffed. Rake: 3 ticks of 13.
+sim.reset(); sim.learn(2, 13); sim.cast(2)
+check("Rend and Tear: no talent API, Rake 3 x 13 = 39", sim.marker(), "39 dmg from 1 DoT(s)")
+sim.reset(); sim.talent(0); sim.learn(2, 13); sim.cast(2)
+check("  rank 0: 39", sim.marker(), "39 dmg from 1 DoT(s)")
+sim.reset(); sim.talent(5); sim.learn(2, 13); sim.cast(2)
+check("  rank 5: 3 x 13 x 1.15 = 45", sim.marker(), "45 dmg from 1 DoT(s)")
+check("  logged", "TALENT Rend and Tear rank 5 (talent tree): x1.15 to bleeds" in sim.log(), True)
+sim.reset(); sim.talent(2); sim.learn(2, 13); sim.cast(2)
+check("  rank 2: 3 x 13 x 1.06 = 41", sim.marker(), "41 dmg from 1 DoT(s)")
+sim.reset(); sim.talent(5); sim.learn("4x5", 23); sim.comboAPI(5); sim.cast(4)
+check("  Rip 5 points: 6 x 23 x 1.15 = 159", sim.marker(), "159 dmg from 1 DoT(s)")
+sim.reset(); sim.talent(5); sim.learn(1062, 9); sim.cast(1062)
+check("  not on Nature DoTs (Entangling Roots 5 x 9)", sim.marker(), "45 dmg from 1 DoT(s)")
+sim.reset(); sim.talent(5); sim.playerClass("ROGUE"); sim.learn(33, 40); sim.cast(33)
+check("  not for other classes (a rogue's Garrote 6 x 40)", sim.marker(), "240 dmg from 1 DoT(s)")
+
+# Learning divides it out: a readable tick of 15 at 5/5 is a 13 tick; so is the meter's total (Rake's upfront hit
+# counted with the bonus too: 19 x 1.15 + 3 x 13 x 1.15 = 66.7).
+sim.reset(); base = sim.time(); sim.talent(5); sim.learn(2, 13); sim.cast(2)
+at(3.0); sim.hit(15, 1)
+check("Rend and Tear: readable Rake tick 15 at 5/5 learns 13", round(sim.learned(2), 1), 13)
+sim.reset(); base = sim.time(); sim.talent(5); sim.cast(2)
+for t in (3.0, 6.0, 9.0):
+    at(t); sim.hiddenHit(1)
+check("  meter: Rake 66.7 with 3 hidden ticks learns 13", (sim.meter(2, 66.7), round(sim.learned(2), 1)), (1, 13))
+
+# Sizes learned before this version held the bonus: divided by today's factor once, per spell, at its first cast.
+sim.reset(); sim.learn(2, 15); sim.talent(5, True); sim.cast(2)
+check("Rend and Tear: an old learned size (15) is rescaled to 13 once", round(sim.learned(2), 2), 13.04)
+check("  logged", "learned size 2 15.0 -> 13.0" in sim.log(), True)
+sim.cast(2)
+check("  not again at the next cast", round(sim.learned(2), 2), 13.04)
+sim.reset(); sim.learn("4x5", 26); sim.learn("4x3", 23); sim.talent(5, True); sim.comboAPI(5); sim.cast(4)
+check("  every combo point key of the spell", (round(sim.learned("4x5"), 1), round(sim.learned("4x3"), 1)), (22.6, 20))
+sim.reset(); sim.learn(2, 15); sim.talent(0, True); sim.cast(2)
+check("  rank 0: left alone", sim.learned(2), 15)
+sim.reset(); sim.learn(2, 15); sim.cast(2)
+check("  rank unread: left alone (until it's read)", sim.learned(2), 15)
+
+# Ferocious Bite gets it while one of our bleeds is on the target (Execute.lua).
+sim.reset(); base = sim.time(); sim.talent(5)
+check("Bite bonus: no bleed on the target", sim.biteFactor(), "1.00 false")
+sim.cast(1)
+check("  a Shadow DoT isn't a bleed", sim.biteFactor(), "1.00 false")
+sim.cast(2)
+check("  Rake on the target: 1.15", sim.biteFactor(), "1.15 true")
+sim.target("other")
+check("  not on another mob", sim.biteFactor(), "1.00 false")
+sim.target("mob"); at(9.5)
+check("  Rake expired: none", sim.biteFactor(), "1.00 false")
 
 # 6. Curse of the Elements (Forever: +8% Magic damage taken for 5 min) amplifies every non-Physical DoT.
 # Corruption: 4 ticks of 25 every 3s = 100; Immolate: 5 ticks of 20 = 100.

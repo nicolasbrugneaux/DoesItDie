@@ -554,8 +554,109 @@ local function ampDoubtful(dot)
     return false
 end
 
+-- Rend and Tear (Forever druid talent, Feral, 5 ranks): "Increases damage done by your melee abilities on Bleeding
+-- targets by 3%" per rank, 15% at 5/5 (wowforevertalents.com, 2026-12-06; it was 2% per rank at launch). The
+-- November 11, 2026 hotfix made it "work on Pounce Bleed", so bleed ticks get it too. A druid's Physical DoTs are
+-- all bleeds (Rake, Rip, Lacerate, Pounce), and their ticks always land on a bleeding mob (their own bleed), so
+-- the bonus is a constant factor on them: each such DoT keeps the factor of its cast (dot.talentFactor), which
+-- tickMultiplier applies, so learned sizes are the unbuffed tick and a respec doesn't skew them. Ferocious Bite
+-- gets it only while one of our bleeds is on the target (Execute.lua, RAT.biteFactor). Bleeds of others (a
+-- warrior's Rend) also count in game but can't be seen, so Bite errs low there.
+-- The rank is read from the talent tree (by English name, or the client's name for the talent's spell ID), else
+-- IsPlayerSpell on that ID (rank unknown: 1 assumed, errs low). Reread at most every 5 s; the last read is kept.
+-- Unverified in-game: the talent lookup, and whether Forever's tooltips already include the bonus (they include
+-- spell power) -- if they did, the description estimate would run high until a tick or the meter teaches a size.
+local RAT = { name = "Rend and Tear", spellID = 1223246, perRank = 0.03, ranks = 5, readAt = -math.huge }
+
+function RAT.call(fn, ...)
+    if type(fn) ~= "function" then return nil end
+    local ok, a, b, c, d, e = pcall(fn, ...)
+    if not ok then return nil end
+    return a, b, c, d, e
+end
+
+-- The talent's rank (0 if not learned), and how it was found; nil if nothing could say.
+function RAT.readRank()
+    local names = { [RAT.name] = true }
+    local localName = C_Spell and RAT.call(C_Spell.GetSpellName, RAT.spellID)
+    if type(localName) == "string" and not isSecret(localName) then names[localName] = true end
+    local tabs = RAT.call(GetNumTalentTabs)
+    if type(tabs) == "number" and not isSecret(tabs) and type(GetTalentInfo) == "function" then
+        for tab = 1, tabs do
+            local count = RAT.call(GetNumTalents, tab)
+            for index = 1, (type(count) == "number" and not isSecret(count)) and count or 0 do
+                local name, _, _, _, rank = RAT.call(GetTalentInfo, tab, index)
+                if type(name) == "string" and not isSecret(name) and names[name] then
+                    if type(rank) == "number" and not isSecret(rank) then return rank, "talent tree" end
+                end
+            end
+        end
+    end
+    local known = RAT.call(IsPlayerSpell, RAT.spellID)
+    if known == true then return 1, "spell known, rank unread" end
+    if known == false then return 0, "spell not known" end
+    return nil
+end
+
+-- The current rank (cached; druids only, 0 for every other class).
+function RAT.rank()
+    if select(2, UnitClass("player")) ~= "DRUID" then return 0 end
+    local now = GetTime()
+    if now - RAT.readAt >= 5 then
+        RAT.readAt = now
+        local rank, how = RAT.readRank()
+        if rank and rank ~= RAT.known then
+            trace(string.format("TALENT %s rank %d (%s): x%.2f to bleeds", RAT.name, rank, how,
+                1 + math.min(rank, RAT.ranks) * RAT.perRank))
+            RAT.known = rank
+        end
+    end
+    return RAT.known or 0
+end
+
+function RAT.factor()
+    return 1 + math.max(0, math.min(RAT.rank(), RAT.ranks)) * RAT.perRank
+end
+
+-- Whether a DoT is one of the druid's bleeds, which Rend and Tear raises.
+function RAT.covers(name, school)
+    return school == SCHOOL_MASKS.Physical and select(2, UnitClass("player")) == "DRUID"
+end
+
+-- The bonus for a melee hit on the mob keyed `key` while one of our bleeds runs there, and whether one does. A
+-- doubtful bleed (an avoid right after its cast) that hasn't ticked may have missed: not counted.
+function RAT.bleedingFactor(key)
+    local dots = key and dotsByTarget[key]
+    if not dots then return 1, false end
+    local now = GetTime()
+    for _, dot in pairs(dots) do
+        local unproven = dot.doubtful and dot.ticksSeen == 0
+        if dot.talentFactor and now < dot.expiresAt and not dot.avoided and not unproven then
+            return RAT.factor(), true
+        end
+    end
+    return 1, false
+end
+
+-- Sizes learned before this version already hold the bonus (every bleed tick had it). The first time a bleed is
+-- cast with a known rank, its spell's learned sizes (every combo point key) are divided by today's factor, once.
+function RAT.rescaleLearned(spellID, factor)
+    db.rendAndTearScaled = db.rendAndTearScaled or {}
+    if db.rendAndTearScaled[spellID] or RAT.known == nil then return end
+    db.rendAndTearScaled[spellID] = true
+    if factor == 1 then return end
+    local prefix = tostring(spellID) .. "x"
+    for key, size in pairs(db.ticks) do
+        if key == spellID or (type(key) == "string" and key:sub(1, #prefix) == prefix) then
+            db.ticks[key] = size / factor
+            trace(string.format("TALENT %s: learned size %s %.1f -> %.1f (the bonus is applied on top now)",
+                RAT.name, tostring(key), size, size / factor))
+        end
+    end
+end
+
 local function tickMultiplier(dot, number, when)
-    return tickShape(dot, number) * ampFactor(dot, when)
+    return tickShape(dot, number) * ampFactor(dot, when) * (dot.talentFactor or 1)
 end
 
 -- A waiting DoT doesn't count toward the marker until its first tick lands (see WAIT_MODES).
@@ -1499,9 +1600,14 @@ local function onPlayerCast(spellID, castGUID)
 
     dotsByTarget[key] = dotsByTarget[key] or {}
     local previous = dotsByTarget[key][name]
+    local talentFactor = RAT.covers(name, SCHOOL_BY_NAME[name] or school) and RAT.factor() or nil
+    if talentFactor then RAT.rescaleLearned(spellID, talentFactor) end -- before newDot reads the learned size
     local dot = newDot(spellID, tickKey, name, total, school, duration, statedInterval, now)
     dot.targetKey = key
-    dot.directFactor = ampFactor(dot, now) -- an amplifier on the mob also raises the upfront hit (learnFromMeter)
+    dot.talentFactor = talentFactor
+    -- An amplifier on the mob also raises the upfront hit (learnFromMeter). So may Rend and Tear (Rake's hit, if
+    -- the mob already bleeds); counting it always errs low: the meter's total leaves less for the ticks.
+    dot.directFactor = ampFactor(dot, now) * (talentFactor or 1)
     local stacking = STACKING_DOTS[name]
     if stacking and stacking.class and select(2, UnitClass("player")) ~= stacking.class then stacking = nil end
     if previous and stacking then stackOnto(dot, previous, stacking.cap) end
@@ -2313,7 +2419,9 @@ local function remainingDamage(dot)
     end
     local crits = CRIT.factor(dot)
     local hasAmps = dot.targetKey and ampsByTarget[dot.targetKey] ~= nil
-    if not dot.shape and not hasAmps then return ticksLeft * expectedTick(dot) * (dot.stacks or 1) * crits end
+    if not dot.shape and not hasAmps then
+        return ticksLeft * expectedTick(dot) * (dot.stacks or 1) * (dot.talentFactor or 1) * crits
+    end
     local average, total = expectedTick(dot), 0
     local first = math.max(1, dot.totalTicks - ticksLeft + 1)
     for offset = 0, ticksLeft - 1 do
@@ -2418,6 +2526,20 @@ function ns.tracking.ownDots()
         if #list > 0 then out[key] = list end
     end
     return out
+end
+
+-- Rend and Tear's factor for a melee hit (Ferocious Bite) on the mob behind `unit`: the talent's bonus while one
+-- of our bleeds is running there (one waiting for its first tick may have missed, so it doesn't count), else 1.
+-- The second value says whether a bleed was found (for the log). Others' bleeds can't be seen: errs low.
+function ns.tracking.rendAndTearFactor(unit)
+    return RAT.bleedingFactor(unitKey(unit or "target"))
+end
+
+-- Rend and Tear's rank (nil while it couldn't be read; 0 for other classes) and its whole factor.
+function ns.tracking.rendAndTearRank()
+    local factor = RAT.factor()
+    if select(2, UnitClass("player")) ~= "DRUID" then return 0, 1 end
+    return RAT.known, factor
 end
 
 -- The DoTs on the mob behind `unit` (e.g. "nameplate3"): per-DoT breakdown and total remaining damage.
